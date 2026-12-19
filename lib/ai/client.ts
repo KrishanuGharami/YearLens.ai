@@ -18,10 +18,16 @@ const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
 const DEFAULT_MAX_RETRIES = 2;
 const REQUEST_TIMEOUT_MS = 45_000;
 
+function cleanEnvValue(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.trim().replace(/^["']|["']$/g, "").trim();
+  return cleaned || undefined;
+}
+
 export function getGeminiConfig(): { apiKey: string | undefined; model: string } {
   return {
-    apiKey: process.env.GEMINI_API_KEY?.trim(),
-    model: process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite",
+    apiKey: cleanEnvValue(process.env.GEMINI_API_KEY),
+    model: cleanEnvValue(process.env.GEMINI_MODEL) || "gemini-3.5-flash-lite",
   };
 }
 
@@ -123,10 +129,24 @@ export async function generateStructuredJson(
 
   if (!res.ok) {
     const status = res.status >= 400 && res.status < 600 ? res.status : 502;
+    let hint: string | undefined;
+    try {
+      const errJson = (await res.json()) as {
+        error?: { status?: string; message?: string };
+      };
+      const rawMsg = errJson.error?.message ?? errJson.error?.status ?? "";
+      if (rawMsg && typeof rawMsg === "string") {
+        // Strip anything resembling an API key before returning as a hint.
+        hint = rawMsg.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[redacted]").slice(0, 220);
+      }
+    } catch {
+      // Ignore non-JSON upstream error bodies to avoid leaking raw responses.
+    }
     throw new AiHttpError(
       `Gemini API request failed (${res.status}). Check the server API key, quota, and model configuration.`,
       status,
-      "GEMINI_API_ERROR"
+      "GEMINI_API_ERROR",
+      hint
     );
   }
 
