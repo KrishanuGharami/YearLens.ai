@@ -21,7 +21,7 @@ const REQUEST_TIMEOUT_MS = 45_000;
 export function getGeminiConfig(): { apiKey: string | undefined; model: string } {
   return {
     apiKey: process.env.GEMINI_API_KEY?.trim(),
-    model: process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash",
+    model: process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite",
   };
 }
 
@@ -67,7 +67,13 @@ export async function fetchWithRetry(
       await sleep(baseDelayMs * 2 ** attempt);
     } catch (err) {
       lastError = err;
-      if (attempt === maxRetries) throw err;
+      if (
+        attempt === maxRetries ||
+        (err instanceof DOMException &&
+          (err.name === "AbortError" || err.name === "TimeoutError"))
+      ) {
+        throw err;
+      }
       await sleep(baseDelayMs * 2 ** attempt);
     }
   }
@@ -95,13 +101,13 @@ export async function generateStructuredJson(
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  )}:generateContent`;
 
   const res = await fetchWithRetry(
     endpoint,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_GUARD }] },
         contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -116,10 +122,10 @@ export async function generateStructuredJson(
   );
 
   if (!res.ok) {
-    const detail = await res.text().catch(() => "");
+    const status = res.status >= 400 && res.status < 600 ? res.status : 502;
     throw new AiHttpError(
-      `Gemini API error (${res.status}). ${detail.slice(0, 260) || "Check API key, quota, and GEMINI_MODEL."}`,
-      res.status >= 400 && res.status < 600 ? res.status : 502,
+      `Gemini API request failed (${res.status}). Check the server API key, quota, and model configuration.`,
+      status,
       "GEMINI_API_ERROR"
     );
   }

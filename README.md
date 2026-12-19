@@ -44,7 +44,7 @@ yearlens_ai/
 ```bash
 npm install
 cp .env.example .env.local
-# Add GEMINI_API_KEY (and optional GEMINI_MODEL, default: gemini-2.5-flash)
+# Add GEMINI_API_KEY (and optional GEMINI_MODEL, default: gemini-3.5-flash-lite)
 npm run dev
 ```
 
