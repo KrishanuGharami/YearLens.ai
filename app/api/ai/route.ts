@@ -19,6 +19,9 @@ import {
 } from "@/lib/services/ai.service";
 import type { AiAction } from "@/types";
 
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
 async function readLimitedBody(req: Request): Promise<string> {
   const reader = req.body?.getReader();
   if (!reader) return "";
