@@ -99,6 +99,24 @@ export function useYearLens() {
     setNotice(null);
   }
 
+  function cancelPendingAi() {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoadingAction(null);
+  }
+
+  function invalidateRecordDerivedData() {
+    setAnalysis(null);
+    setChatMessages([]);
+    setFuturePlan(null);
+    setChallengeResult(null);
+    setSelectedInsightId("");
+    if (story) {
+      setStory(null);
+      setStoryInvalidated(true);
+    }
+  }
+
   function jumpToEvidence(id: string) {
     setEvidenceFilter("all");
     setEvidenceSearch("");
@@ -107,6 +125,7 @@ export function useYearLens() {
   }
 
   function loadDemoData() {
+    cancelPendingAi();
     clearFeedback();
     setRecords(DEMO_RECORDS);
     setAnalysis(null);
@@ -115,6 +134,7 @@ export function useYearLens() {
     setStory(null);
     setStoryInvalidated(false);
     setChallengeResult(null);
+    setSelectedInsightId("");
     setNotice(
       `Loaded ${DEMO_RECORDS.length} demo records across 12 months (including 2 private records: EV-006 & EV-014). Ready to analyze!`
     );
@@ -122,6 +142,7 @@ export function useYearLens() {
   }
 
   function clearAllData() {
+    cancelPendingAi();
     clearFeedback();
     setRecords([]);
     setAnalysis(null);
@@ -149,11 +170,9 @@ export function useYearLens() {
         running = [...running, ...parsed];
         added += parsed.length;
       }
+      cancelPendingAi();
+      invalidateRecordDerivedData();
       setRecords(running);
-      if (story) {
-        setStory(null);
-        setStoryInvalidated(true);
-      }
       setNotice(`Imported ${added} record(s) from ${files.length} file(s).`);
     } catch (err) {
       setErrorState({
@@ -172,16 +191,15 @@ export function useYearLens() {
       return false;
     }
     const added = parseTxt(text, "pasted_note.txt", getNextIdStart(records), "paste", defaults);
+    cancelPendingAi();
+    invalidateRecordDerivedData();
     setRecords((prev) => [...prev, ...added]);
-    if (story && added.some((r) => r.isPrivate)) {
-      setStory(null);
-      setStoryInvalidated(true);
-    }
     setNotice(`Added ${added.length} record(s) with unique evidence IDs.`);
     return true;
   }
 
   function toggleRecordPrivacy(id: string) {
+    cancelPendingAi();
     setRecords((prev) =>
       prev.map((r) => (r.id === id ? { ...r, isPrivate: !r.isPrivate } : r))
     );
@@ -193,6 +211,7 @@ export function useYearLens() {
   }
 
   function setAllPrivacy(isPrivate: boolean) {
+    cancelPendingAi();
     setRecords((prev) => prev.map((r) => ({ ...r, isPrivate })));
     if (story) {
       setStory(null);
@@ -378,8 +397,14 @@ export function useYearLens() {
 
   async function copyStory() {
     if (!story) return;
-    await navigator.clipboard.writeText(formatStoryMarkdown(story));
-    setNotice("Year Story copied to clipboard.");
+    try {
+      await navigator.clipboard.writeText(formatStoryMarkdown(story));
+      setNotice("Year Story copied to clipboard.");
+    } catch (err) {
+      setErrorState({
+        error: err instanceof Error ? err.message : "Could not copy the Year Story.",
+      });
+    }
   }
 
   function downloadStory() {
@@ -392,7 +417,7 @@ export function useYearLens() {
     a.href = url;
     a.download = "yearlens-story.md";
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setNotice("Downloaded yearlens-story.md.");
   }
 

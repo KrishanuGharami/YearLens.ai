@@ -21,10 +21,11 @@ export default function YearLensPage() {
   const privateCount = vm.privacyAudit.excludedPrivateRecords.length;
 
   return (
-    <main id="main-content" className="app-shell">
+    <>
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
+      <main id="main-content" className="app-shell">
       <AppHeader
         hasRecords={vm.records.length > 0}
         onTryDemo={vm.loadDemoData}
@@ -136,6 +137,7 @@ export default function YearLensPage() {
           onDownload={vm.downloadStory}
         />
       )}
-    </main>
+      </main>
+    </>
   );
 }

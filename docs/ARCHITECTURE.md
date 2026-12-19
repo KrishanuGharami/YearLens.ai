@@ -23,3 +23,7 @@ YearLens AI uses a single-app Next.js App Router architecture with strict separa
 4. For `story`, both client and server execute `filterForPublicStory()` — excluding private records, derived insights referencing private IDs or mentioning private IDs in prose, and never forwarding chat history.
 5. Prompt text is wrapped in delimiter tags and sanitized (`lib/security/privacy.ts`) before calling Gemini (`lib/ai/client.ts`).
 6. Every returned evidence ID is verified against actual source record IDs; invalid IDs are stripped and insights with zero valid citations are downgraded to `insufficient`.
+
+## Deployment Trust Boundary
+- `getClientKey()` uses the rightmost `X-Forwarded-For` value. Deploy behind a trusted proxy that overwrites/appends the observed client address; do not expose the app directly with caller-controlled forwarding headers.
+- The in-memory rate limiter is per process. Production deployments with multiple workers or serverless instances should additionally enforce account/IP quotas at the trusted edge.

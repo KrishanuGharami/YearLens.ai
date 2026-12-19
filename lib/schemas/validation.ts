@@ -21,6 +21,13 @@ const VALID_CATEGORIES = new Set([
 ]);
 
 const VALID_SOURCES = new Set(["csv", "txt", "json", "ics", "paste", "demo"]);
+const VALID_SECTIONS = new Set([
+  "patterns",
+  "achievements",
+  "challenges",
+  "turningPoints",
+  "blindSpots",
+]);
 
 /**
  * Validates candidate evidence IDs strictly against known source record IDs.
@@ -130,4 +137,46 @@ export function sanitizeIncomingRecords(raw: unknown): YearRecord[] {
       };
     })
     .filter((r) => r.content.trim().length > 0 || r.title.trim().length > 0);
+}
+
+export function sanitizeIncomingInsights(
+  raw: unknown,
+  allowedIds: Set<string>
+): EvidenceInsight[] {
+  if (!Array.isArray(raw)) return [];
+
+  return raw.slice(0, 12).flatMap((item): EvidenceInsight[] => {
+    if (!item || typeof item !== "object") return [];
+    const candidate = item as Record<string, unknown>;
+    if (
+      typeof candidate.id !== "string" ||
+      typeof candidate.section !== "string" ||
+      !VALID_SECTIONS.has(candidate.section) ||
+      typeof candidate.title !== "string" ||
+      typeof candidate.summary !== "string" ||
+      !candidate.title.trim() ||
+      !candidate.summary.trim()
+    ) {
+      return [];
+    }
+
+    const confidence =
+      typeof candidate.confidence === "string" &&
+      ["high", "medium", "low", "insufficient"].includes(candidate.confidence)
+        ? (candidate.confidence as EvidenceInsight["confidence"])
+        : "insufficient";
+    const { valid } = validateEvidenceIds(candidate.evidenceIds, allowedIds);
+    return [{
+      id: candidate.id.slice(0, 32),
+      section: candidate.section as EvidenceInsight["section"],
+      title: candidate.title.trim().slice(0, 160),
+      summary: candidate.summary.trim().slice(0, 800),
+      evidenceIds: valid,
+      confidence,
+      insufficientEvidence: Boolean(candidate.insufficientEvidence) || valid.length === 0,
+      ...(typeof candidate.caveat === "string"
+        ? { caveat: candidate.caveat.trim().slice(0, 400) }
+        : {}),
+    }];
+  });
 }

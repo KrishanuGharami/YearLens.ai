@@ -70,8 +70,10 @@ export const defaultAiRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 export function getClientKey(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first.slice(0, 64);
+    // The trusted edge proxy must append the address it observed. Using the
+    // rightmost entry prevents callers from rotating a spoofed leftmost value.
+    const observed = forwarded.split(",").at(-1)?.trim();
+    if (observed) return observed.slice(0, 64);
   }
   const realIp = req.headers.get("x-real-ip")?.trim();
   return realIp ? realIp.slice(0, 64) : "local";

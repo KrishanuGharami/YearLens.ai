@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   enforceInsightEvidence,
+  sanitizeIncomingInsights,
   sanitizeIncomingRecords,
   validateEvidenceIds,
 } from "../../lib/schemas/validation.ts";
@@ -52,4 +53,25 @@ test("sanitizeIncomingRecords normalizes categories, clamps scales, and drops em
   assert.equal(cleaned[0]?.mood, undefined);
   assert.equal(cleaned[0]?.energy, 4);
   assert.equal(cleaned[0]?.isPrivate, true);
+});
+
+test("sanitizeIncomingInsights rejects malformed entries and strips unknown evidence IDs", () => {
+  const insights = sanitizeIncomingInsights(
+    [
+      null,
+      { id: "x", section: "patterns", title: "", summary: "blank title" },
+      {
+        id: "pattern-1",
+        section: "patterns",
+        title: "Grounded pattern",
+        summary: "Supported by one source.",
+        evidenceIds: ["EV-001", "EV-999"],
+        confidence: "high",
+      },
+    ],
+    new Set(["EV-001"])
+  );
+
+  assert.equal(insights.length, 1);
+  assert.deepEqual(insights[0]?.evidenceIds, ["EV-001"]);
 });
