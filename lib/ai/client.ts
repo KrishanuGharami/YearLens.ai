@@ -14,6 +14,10 @@ export class AiHttpError extends Error {
   }
 }
 
+const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+const DEFAULT_MAX_RETRIES = 2;
+const REQUEST_TIMEOUT_MS = 45_000;
+
 export function getGeminiConfig(): { apiKey: string | undefined; model: string } {
   return {
     apiKey: process.env.GEMINI_API_KEY?.trim(),
@@ -30,12 +34,54 @@ export function parseJsonFromGemini(rawText: string): Record<string, unknown> {
   return JSON.parse(cleaned) as Record<string, unknown>;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Performs a fetch call with bounded exponential backoff for transient HTTP
+ * statuses (429, 502, 503, 504) and network errors. Never retries 4xx errors.
+ */
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  options: RetryOptions = {}
+): Promise<Response> {
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const baseDelayMs = options.baseDelayMs ?? 300;
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchFn(url, init);
+      if (!TRANSIENT_STATUSES.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+      await sleep(baseDelayMs * 2 ** attempt);
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries) throw err;
+      await sleep(baseDelayMs * 2 ** attempt);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Upstream request failed.");
+}
+
 /**
  * Executes a structured-JSON prompt against the server-side Gemini REST API.
- * Never fabricates responses if credentials are missing or the upstream call fails.
+ * Includes timeout, bounded transient retries, and strict JSON parsing.
+ * Never fabricates responses if credentials are missing or upstream calls fail.
  */
 export async function generateStructuredJson(
-  prompt: string
+  prompt: string,
+  retryOptions?: RetryOptions
 ): Promise<Record<string, unknown>> {
   const { apiKey, model } = getGeminiConfig();
   if (!apiKey) {
@@ -51,26 +97,23 @@ export async function generateStructuredJson(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: SYSTEM_GUARD }],
-      },
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: prompt }],
+  const res = await fetchWithRetry(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_GUARD }] },
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: "application/json",
         },
-      ],
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: "application/json",
-      },
-    }),
-    signal: AbortSignal.timeout(45000),
-  });
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    },
+    retryOptions
+  );
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
@@ -82,9 +125,7 @@ export async function generateStructuredJson(
   }
 
   const data = (await res.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
 
   const text = data.candidates?.[0]?.content?.parts

@@ -24,6 +24,25 @@ import {
   filterForPublicStory,
   sanitizeForPrompt,
 } from "../security/privacy.ts";
+import {
+  BoundedTtlCache,
+  buildScopedCacheKey,
+  InFlightDeduplicator,
+} from "../utils/cache.ts";
+
+// Bounded, TTL-scoped caches & in-flight deduplicators prevent duplicate Gemini calls.
+// Every key hashes full record contents and privacy state so stale or private data
+// is never served after any edit or privacy toggle.
+const analyzeCache = new BoundedTtlCache<AnalysisResult>(32, 5 * 60_000);
+const planCache = new BoundedTtlCache<FuturePlan>(32, 5 * 60_000);
+const storyCache = new BoundedTtlCache<YearStory>(32, 5 * 60_000);
+const inflightRequests = new InFlightDeduplicator<unknown>();
+
+export function clearAiCaches(): void {
+  analyzeCache.clear();
+  planCache.clear();
+  storyCache.clear();
+}
 
 function normalizeInsights(
   rawList: unknown,
@@ -60,25 +79,36 @@ function normalizeInsights(
 }
 
 export async function runAnalyzeService(records: YearRecord[]): Promise<AnalysisResult> {
-  const allowedIds = new Set(records.map((r) => r.id));
-  const raw = await generateStructuredJson(buildAnalyzePrompt(records));
+  const cacheKey = buildScopedCacheKey("analyze", {
+    privacy: computePrivacySnapshot(records),
+    records,
+  });
+  const cached = analyzeCache.get(cacheKey);
+  if (cached) return cached;
 
-  return {
-    overview:
-      typeof raw.overview === "string" ? raw.overview.trim() : "Analysis completed.",
-    insufficientDataAreas: Array.isArray(raw.insufficientDataAreas)
-      ? raw.insufficientDataAreas
-          .filter((x): x is string => typeof x === "string")
-          .slice(0, 8)
-      : [],
-    patterns: normalizeInsights(raw.patterns, "patterns", allowedIds),
-    achievements: normalizeInsights(raw.achievements, "achievements", allowedIds),
-    challenges: normalizeInsights(raw.challenges, "challenges", allowedIds),
-    turningPoints: normalizeInsights(raw.turningPoints, "turningPoints", allowedIds),
-    blindSpots: normalizeInsights(raw.blindSpots, "blindSpots", allowedIds),
-    generatedAt: new Date().toISOString(),
-    recordCountUsed: records.length,
-  };
+  return inflightRequests.run(cacheKey, async () => {
+    const allowedIds = new Set(records.map((r) => r.id));
+    const raw = await generateStructuredJson(buildAnalyzePrompt(records));
+
+    const result: AnalysisResult = {
+      overview:
+        typeof raw.overview === "string" ? raw.overview.trim() : "Analysis completed.",
+      insufficientDataAreas: Array.isArray(raw.insufficientDataAreas)
+        ? raw.insufficientDataAreas
+            .filter((x): x is string => typeof x === "string")
+            .slice(0, 8)
+        : [],
+      patterns: normalizeInsights(raw.patterns, "patterns", allowedIds),
+      achievements: normalizeInsights(raw.achievements, "achievements", allowedIds),
+      challenges: normalizeInsights(raw.challenges, "challenges", allowedIds),
+      turningPoints: normalizeInsights(raw.turningPoints, "turningPoints", allowedIds),
+      blindSpots: normalizeInsights(raw.blindSpots, "blindSpots", allowedIds),
+      generatedAt: new Date().toISOString(),
+      recordCountUsed: records.length,
+    };
+    analyzeCache.set(cacheKey, result);
+    return result;
+  }) as Promise<AnalysisResult>;
 }
 
 export async function runChatService(
@@ -86,26 +116,40 @@ export async function runChatService(
   question: string,
   chatHistory: Array<{ role: "user" | "assistant"; content: string }>
 ) {
-  const allowedIds = new Set(records.map((r) => r.id));
-  const raw = await generateStructuredJson(
-    buildChatPrompt(records, question, chatHistory)
-  );
-  const { valid, invalid } = validateEvidenceIds(raw.evidenceIds, allowedIds);
-  const insufficientEvidence = Boolean(raw.insufficientEvidence) || valid.length === 0;
+  const dedupeKey = buildScopedCacheKey("chat", {
+    privacy: computePrivacySnapshot(records),
+    question,
+    chatHistory: chatHistory.slice(-6),
+  });
 
-  return {
-    answer:
-      typeof raw.answer === "string" ? raw.answer.trim() : "No answer generated.",
-    evidenceIds: valid,
-    invalidEvidenceIds: invalid.length > 0 ? invalid : undefined,
-    insufficientEvidence,
-    note:
-      typeof raw.note === "string" && raw.note.trim()
-        ? raw.note.trim()
-        : valid.length === 0
-          ? "No verified source record IDs matched this answer."
-          : undefined,
-  };
+  return inflightRequests.run(dedupeKey, async () => {
+    const allowedIds = new Set(records.map((r) => r.id));
+    const raw = await generateStructuredJson(
+      buildChatPrompt(records, question, chatHistory)
+    );
+    const { valid, invalid } = validateEvidenceIds(raw.evidenceIds, allowedIds);
+    const insufficientEvidence = Boolean(raw.insufficientEvidence) || valid.length === 0;
+
+    return {
+      answer:
+        typeof raw.answer === "string" ? raw.answer.trim() : "No answer generated.",
+      evidenceIds: valid,
+      invalidEvidenceIds: invalid.length > 0 ? invalid : undefined,
+      insufficientEvidence,
+      note:
+        typeof raw.note === "string" && raw.note.trim()
+          ? raw.note.trim()
+          : valid.length === 0
+            ? "No verified source record IDs matched this answer."
+            : undefined,
+    };
+  }) as Promise<{
+    answer: string;
+    evidenceIds: string[];
+    invalidEvidenceIds?: string[];
+    insufficientEvidence: boolean;
+    note?: string;
+  }>;
 }
 
 export async function runChallengeService(
@@ -147,42 +191,54 @@ export async function runPlanService(
   records: YearRecord[],
   insights: EvidenceInsight[]
 ): Promise<FuturePlan> {
-  const allowedIds = new Set(records.map((r) => r.id));
-  const raw = await generateStructuredJson(buildPlanPrompt(records, insights));
-  const rawGoals = Array.isArray(raw.goals) ? raw.goals : [];
-
-  const goals: FutureGoal[] = rawGoals.slice(0, 6).map((g, idx) => {
-    const obj = g && typeof g === "object" ? (g as Record<string, unknown>) : {};
-    const { valid } = validateEvidenceIds(obj.evidenceIds, allowedIds);
-    return {
-      id: `GOAL-${idx + 1}`,
-      title:
-        typeof obj.title === "string" && obj.title.trim()
-          ? obj.title.trim()
-          : `Goal ${idx + 1}`,
-      rationale: typeof obj.rationale === "string" ? obj.rationale.trim() : "",
-      evidenceIds: valid,
-      actionSteps: Array.isArray(obj.actionSteps)
-        ? obj.actionSteps.filter((x): x is string => typeof x === "string").slice(0, 5)
-        : [],
-      milestones: Array.isArray(obj.milestones)
-        ? obj.milestones.filter((x): x is string => typeof x === "string").slice(0, 4)
-        : [],
-      insufficientEvidence: Boolean(obj.insufficientEvidence) || valid.length === 0,
-    };
+  const cacheKey = buildScopedCacheKey("plan", {
+    privacy: computePrivacySnapshot(records),
+    records,
+    insights,
   });
+  const cached = planCache.get(cacheKey);
+  if (cached) return cached;
 
-  return {
-    theme:
-      typeof raw.theme === "string" ? raw.theme.trim() : "Sustainable momentum",
-    goals,
-    insufficientEvidenceNotes: Array.isArray(raw.insufficientEvidenceNotes)
-      ? raw.insufficientEvidenceNotes
-          .filter((x): x is string => typeof x === "string")
-          .slice(0, 6)
-      : [],
-    generatedAt: new Date().toISOString(),
-  };
+  return inflightRequests.run(cacheKey, async () => {
+    const allowedIds = new Set(records.map((r) => r.id));
+    const raw = await generateStructuredJson(buildPlanPrompt(records, insights));
+    const rawGoals = Array.isArray(raw.goals) ? raw.goals : [];
+
+    const goals: FutureGoal[] = rawGoals.slice(0, 6).map((g, idx) => {
+      const obj = g && typeof g === "object" ? (g as Record<string, unknown>) : {};
+      const { valid } = validateEvidenceIds(obj.evidenceIds, allowedIds);
+      return {
+        id: `GOAL-${idx + 1}`,
+        title:
+          typeof obj.title === "string" && obj.title.trim()
+            ? obj.title.trim()
+            : `Goal ${idx + 1}`,
+        rationale: typeof obj.rationale === "string" ? obj.rationale.trim() : "",
+        evidenceIds: valid,
+        actionSteps: Array.isArray(obj.actionSteps)
+          ? obj.actionSteps.filter((x): x is string => typeof x === "string").slice(0, 5)
+          : [],
+        milestones: Array.isArray(obj.milestones)
+          ? obj.milestones.filter((x): x is string => typeof x === "string").slice(0, 4)
+          : [],
+        insufficientEvidence: Boolean(obj.insufficientEvidence) || valid.length === 0,
+      };
+    });
+
+    const plan: FuturePlan = {
+      theme:
+        typeof raw.theme === "string" ? raw.theme.trim() : "Sustainable momentum",
+      goals,
+      insufficientEvidenceNotes: Array.isArray(raw.insufficientEvidenceNotes)
+        ? raw.insufficientEvidenceNotes
+            .filter((x): x is string => typeof x === "string")
+            .slice(0, 6)
+        : [],
+      generatedAt: new Date().toISOString(),
+    };
+    planCache.set(cacheKey, plan);
+    return plan;
+  }) as Promise<FuturePlan>;
 }
 
 export async function runStoryService(
@@ -207,28 +263,41 @@ export async function runStoryService(
     );
   }
 
-  const raw = await generateStructuredJson(
-    buildStoryPrompt(publicRecords, safeInsights)
-  );
+  const privacySnapshot = computePrivacySnapshot(records);
+  const cacheKey = buildScopedCacheKey("story", {
+    privacySnapshot,
+    publicRecords,
+    safeInsights,
+  });
+  const cached = storyCache.get(cacheKey);
+  if (cached) return cached;
 
-  return {
-    title:
-      typeof raw.title === "string" && raw.title.trim()
-        ? raw.title.trim()
-        : "My Year in Review",
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle.trim() : "",
-    narrative: typeof raw.narrative === "string" ? raw.narrative.trim() : "",
-    highlights: Array.isArray(raw.highlights)
-      ? raw.highlights.filter((x): x is string => typeof x === "string").slice(0, 6)
-      : [],
-    closingReflection:
-      typeof raw.closingReflection === "string"
-        ? raw.closingReflection.trim()
-        : "",
-    includedRecordIds: publicRecords.map((r) => r.id),
-    excludedPrivateCount: excludedPrivateRecords.length,
-    excludedInsightCount: excludedInsights.length,
-    generatedAt: new Date().toISOString(),
-    privacySnapshot: computePrivacySnapshot(records),
-  };
+  return inflightRequests.run(cacheKey, async () => {
+    const raw = await generateStructuredJson(
+      buildStoryPrompt(publicRecords, safeInsights)
+    );
+
+    const story: YearStory = {
+      title:
+        typeof raw.title === "string" && raw.title.trim()
+          ? raw.title.trim()
+          : "My Year in Review",
+      subtitle: typeof raw.subtitle === "string" ? raw.subtitle.trim() : "",
+      narrative: typeof raw.narrative === "string" ? raw.narrative.trim() : "",
+      highlights: Array.isArray(raw.highlights)
+        ? raw.highlights.filter((x): x is string => typeof x === "string").slice(0, 6)
+        : [],
+      closingReflection:
+        typeof raw.closingReflection === "string"
+          ? raw.closingReflection.trim()
+          : "",
+      includedRecordIds: publicRecords.map((r) => r.id),
+      excludedPrivateCount: excludedPrivateRecords.length,
+      excludedInsightCount: excludedInsights.length,
+      generatedAt: new Date().toISOString(),
+      privacySnapshot,
+    };
+    storyCache.set(cacheKey, story);
+    return story;
+  }) as Promise<YearStory>;
 }

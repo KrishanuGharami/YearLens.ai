@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { DEMO_RECORDS } from "@/lib/services/demo-data";
 import { parseTxt, parseUploadedFile } from "@/lib/services/parser.service";
 import {
   computePrivacySnapshot,
   filterForPublicStory,
 } from "@/lib/security/privacy";
+import { MAX_FILE_BYTES } from "@/lib/security/rate-limiter";
 import {
   computeMonthlyStats,
   flattenInsights,
@@ -64,6 +65,7 @@ export function useYearLens() {
     original: EvidenceInsight;
     revised: EvidenceInsight;
   } | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const allInsights = useMemo(() => flattenInsights(analysis), [analysis]);
   const privacyAudit = useMemo(
@@ -139,6 +141,9 @@ export function useYearLens() {
       let running = [...records];
       let added = 0;
       for (const file of Array.from(files)) {
+        if (file.size > MAX_FILE_BYTES) {
+          throw new Error(`"${file.name}" exceeds the 2 MB file size limit.`);
+        }
         const text = await file.text();
         const parsed = parseUploadedFile(file.name, text, getNextIdStart(running));
         running = [...running, ...parsed];
@@ -200,6 +205,11 @@ export function useYearLens() {
     payload: Record<string, unknown>,
     action: AiAction
   ): Promise<T | null> {
+    // Cancel any superseded in-flight request before starting a new one.
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     clearFeedback();
     setLoadingAction(action);
     try {
@@ -207,6 +217,7 @@ export function useYearLens() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, action }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -219,12 +230,18 @@ export function useYearLens() {
       }
       return data as T;
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return null;
+      }
       setErrorState({
         error: err instanceof Error ? err.message : "Network error calling /api/ai.",
       });
       return null;
     } finally {
-      setLoadingAction(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setLoadingAction(null);
+      }
     }
   }
 
