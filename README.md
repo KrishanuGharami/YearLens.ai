@@ -2,15 +2,43 @@
 
 GenAI-powered Year-in-Review analyst built with Next.js App Router, TypeScript, and the server-side Gemini API.
 
-## Features
-- **Import:** Upload CSV, TXT/MD, JSON, or ICS files (drag & drop supported) or paste journal notes. Every record gets a unique evidence ID (`EV-001`, ...). Includes **Try Demo** with 20 realistic records across 12 months.
-- **Analyze:** Identifies patterns, achievements, challenges, turning points, and blind spots using Gemini with structured JSON output. Every claim is verified against source record IDs and flags insufficient evidence.
-- **Evidence:** Search, filter, and inspect original uploaded records. Click any evidence ID pill anywhere in the app to jump straight to its source record.
-- **AI Chat:** Ask questions about your year (including *"Which months drained me most, and why?"*) with verified source citations.
-- **Challenge:** Dispute or correct any conclusion and re-evaluate it honestly against source records.
-- **Future Plan:** Generate realistic goals, weekly action steps, and measurable milestones tied to evidence IDs.
-- **Privacy:** Mark any record private. Private records, derived insights referencing them, and unfiltered chat history are strictly excluded from story generation, and privacy changes immediately invalidate existing stories.
-- **Year Story:** Generate a shareable narrative from public records only, with copy and Markdown download.
+## Project Structure
+```text
+yearlens_ai/
+├── app/
+│   ├── page.tsx
+│   ├── layout.tsx
+│   ├── globals.css
+│   └── api/ai/route.ts
+├── components/
+│   ├── layout/        # AppHeader, StatsStrip, TabNav
+│   ├── features/      # Import, Analyze, Evidence, Chat, Challenge, Plan, Privacy, Story tabs
+│   └── ui/            # EvidencePills, StatusBanner
+├── hooks/
+│   └── useYearLens.ts
+├── lib/
+│   ├── ai/            # client.ts, prompts.ts
+│   ├── services/      # ai.service.ts, parser.service.ts, demo-data.ts
+│   ├── schemas/       # validation.ts
+│   ├── security/      # privacy.ts
+│   └── utils/         # date.ts
+├── types/
+│   └── index.ts
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   └── components/
+├── docs/
+│   ├── ARCHITECTURE.md
+│   └── REQUIREMENTS.md
+├── .env.example
+├── .gitignore
+├── AGENTS.md
+├── README.md
+├── next.config.mjs
+├── package.json
+└── tsconfig.json
+```
 
 ## Setup
 ```bash
@@ -27,7 +55,4 @@ npm run typecheck
 npm run build
 ```
 
-## Security Notes
-- `GEMINI_API_KEY` is read strictly server-side inside `app/api/ai/route.ts`.
-- Untrusted record text is sanitized and wrapped in explicit delimiter tags to resist prompt injection.
-- Story generation enforces privacy filtering both client-side and server-side.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) for full details.

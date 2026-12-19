@@ -1,0 +1,234 @@
+import type {
+  AnalysisResult,
+  EvidenceInsight,
+  FutureGoal,
+  FuturePlan,
+  InsightSection,
+  YearRecord,
+  YearStory,
+} from "../../types/index.ts";
+import { AiHttpError, generateStructuredJson } from "../ai/client.ts";
+import {
+  buildAnalyzePrompt,
+  buildChallengePrompt,
+  buildChatPrompt,
+  buildPlanPrompt,
+  buildStoryPrompt,
+} from "../ai/prompts.ts";
+import {
+  enforceInsightEvidence,
+  validateEvidenceIds,
+} from "../schemas/validation.ts";
+import {
+  computePrivacySnapshot,
+  filterForPublicStory,
+  sanitizeForPrompt,
+} from "../security/privacy.ts";
+
+function normalizeInsights(
+  rawList: unknown,
+  section: InsightSection,
+  allowedIds: Set<string>
+): EvidenceInsight[] {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.slice(0, 6).map((item, idx) => {
+    const obj = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+    const rawConf = typeof obj.confidence === "string" ? obj.confidence : "medium";
+    const confidence = ["high", "medium", "low", "insufficient"].includes(rawConf)
+      ? (rawConf as EvidenceInsight["confidence"])
+      : "medium";
+    const insight: EvidenceInsight = {
+      id: `${section.toUpperCase().slice(0, 3)}-${idx + 1}`,
+      section,
+      title:
+        typeof obj.title === "string" && obj.title.trim()
+          ? obj.title.trim()
+          : "Untitled insight",
+      summary: typeof obj.summary === "string" ? obj.summary.trim() : "",
+      evidenceIds: Array.isArray(obj.evidenceIds)
+        ? obj.evidenceIds.filter((x): x is string => typeof x === "string")
+        : [],
+      confidence,
+      insufficientEvidence: Boolean(obj.insufficientEvidence),
+      caveat:
+        typeof obj.caveat === "string" && obj.caveat.trim()
+          ? obj.caveat.trim()
+          : undefined,
+    };
+    return enforceInsightEvidence(insight, allowedIds);
+  });
+}
+
+export async function runAnalyzeService(records: YearRecord[]): Promise<AnalysisResult> {
+  const allowedIds = new Set(records.map((r) => r.id));
+  const raw = await generateStructuredJson(buildAnalyzePrompt(records));
+
+  return {
+    overview:
+      typeof raw.overview === "string" ? raw.overview.trim() : "Analysis completed.",
+    insufficientDataAreas: Array.isArray(raw.insufficientDataAreas)
+      ? raw.insufficientDataAreas
+          .filter((x): x is string => typeof x === "string")
+          .slice(0, 8)
+      : [],
+    patterns: normalizeInsights(raw.patterns, "patterns", allowedIds),
+    achievements: normalizeInsights(raw.achievements, "achievements", allowedIds),
+    challenges: normalizeInsights(raw.challenges, "challenges", allowedIds),
+    turningPoints: normalizeInsights(raw.turningPoints, "turningPoints", allowedIds),
+    blindSpots: normalizeInsights(raw.blindSpots, "blindSpots", allowedIds),
+    generatedAt: new Date().toISOString(),
+    recordCountUsed: records.length,
+  };
+}
+
+export async function runChatService(
+  records: YearRecord[],
+  question: string,
+  chatHistory: Array<{ role: "user" | "assistant"; content: string }>
+) {
+  const allowedIds = new Set(records.map((r) => r.id));
+  const raw = await generateStructuredJson(
+    buildChatPrompt(records, question, chatHistory)
+  );
+  const { valid, invalid } = validateEvidenceIds(raw.evidenceIds, allowedIds);
+  const insufficientEvidence = Boolean(raw.insufficientEvidence) || valid.length === 0;
+
+  return {
+    answer:
+      typeof raw.answer === "string" ? raw.answer.trim() : "No answer generated.",
+    evidenceIds: valid,
+    invalidEvidenceIds: invalid.length > 0 ? invalid : undefined,
+    insufficientEvidence,
+    note:
+      typeof raw.note === "string" && raw.note.trim()
+        ? raw.note.trim()
+        : valid.length === 0
+          ? "No verified source record IDs matched this answer."
+          : undefined,
+  };
+}
+
+export async function runChallengeService(
+  records: YearRecord[],
+  insight: EvidenceInsight,
+  challengeText: string
+): Promise<EvidenceInsight> {
+  const allowedIds = new Set(records.map((r) => r.id));
+  const raw = await generateStructuredJson(
+    buildChallengePrompt(records, insight, challengeText)
+  );
+
+  const revisedBase: EvidenceInsight = {
+    id: insight.id,
+    section: insight.section,
+    title:
+      typeof raw.title === "string" && raw.title.trim()
+        ? raw.title.trim()
+        : `${insight.title} (Revised)`,
+    summary: typeof raw.summary === "string" ? raw.summary.trim() : "",
+    evidenceIds: Array.isArray(raw.evidenceIds)
+      ? raw.evidenceIds.filter((x): x is string => typeof x === "string")
+      : [],
+    confidence:
+      typeof raw.confidence === "string" &&
+      ["high", "medium", "low", "insufficient"].includes(raw.confidence)
+        ? (raw.confidence as EvidenceInsight["confidence"])
+        : "medium",
+    insufficientEvidence: Boolean(raw.insufficientEvidence),
+    caveat: typeof raw.caveat === "string" ? raw.caveat.trim() : undefined,
+    revisedFrom: insight.summary,
+    userChallenge: sanitizeForPrompt(challengeText, 400),
+  };
+
+  return enforceInsightEvidence(revisedBase, allowedIds);
+}
+
+export async function runPlanService(
+  records: YearRecord[],
+  insights: EvidenceInsight[]
+): Promise<FuturePlan> {
+  const allowedIds = new Set(records.map((r) => r.id));
+  const raw = await generateStructuredJson(buildPlanPrompt(records, insights));
+  const rawGoals = Array.isArray(raw.goals) ? raw.goals : [];
+
+  const goals: FutureGoal[] = rawGoals.slice(0, 6).map((g, idx) => {
+    const obj = g && typeof g === "object" ? (g as Record<string, unknown>) : {};
+    const { valid } = validateEvidenceIds(obj.evidenceIds, allowedIds);
+    return {
+      id: `GOAL-${idx + 1}`,
+      title:
+        typeof obj.title === "string" && obj.title.trim()
+          ? obj.title.trim()
+          : `Goal ${idx + 1}`,
+      rationale: typeof obj.rationale === "string" ? obj.rationale.trim() : "",
+      evidenceIds: valid,
+      actionSteps: Array.isArray(obj.actionSteps)
+        ? obj.actionSteps.filter((x): x is string => typeof x === "string").slice(0, 5)
+        : [],
+      milestones: Array.isArray(obj.milestones)
+        ? obj.milestones.filter((x): x is string => typeof x === "string").slice(0, 4)
+        : [],
+      insufficientEvidence: Boolean(obj.insufficientEvidence) || valid.length === 0,
+    };
+  });
+
+  return {
+    theme:
+      typeof raw.theme === "string" ? raw.theme.trim() : "Sustainable momentum",
+    goals,
+    insufficientEvidenceNotes: Array.isArray(raw.insufficientEvidenceNotes)
+      ? raw.insufficientEvidenceNotes
+          .filter((x): x is string => typeof x === "string")
+          .slice(0, 6)
+      : [],
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+export async function runStoryService(
+  records: YearRecord[],
+  insights: EvidenceInsight[]
+): Promise<YearStory> {
+  // Defense-in-depth server-side privacy filtering.
+  // Never forwards private records, derived private insights, or chat history.
+  const {
+    publicRecords,
+    excludedPrivateRecords,
+    safeInsights,
+    excludedInsights,
+  } = filterForPublicStory(records, insights);
+
+  if (publicRecords.length === 0) {
+    throw new AiHttpError(
+      "No non-private records are available to generate a shareable Year Story.",
+      400,
+      "NO_PUBLIC_RECORDS",
+      "Mark at least one record as public in the Privacy tab."
+    );
+  }
+
+  const raw = await generateStructuredJson(
+    buildStoryPrompt(publicRecords, safeInsights)
+  );
+
+  return {
+    title:
+      typeof raw.title === "string" && raw.title.trim()
+        ? raw.title.trim()
+        : "My Year in Review",
+    subtitle: typeof raw.subtitle === "string" ? raw.subtitle.trim() : "",
+    narrative: typeof raw.narrative === "string" ? raw.narrative.trim() : "",
+    highlights: Array.isArray(raw.highlights)
+      ? raw.highlights.filter((x): x is string => typeof x === "string").slice(0, 6)
+      : [],
+    closingReflection:
+      typeof raw.closingReflection === "string"
+        ? raw.closingReflection.trim()
+        : "",
+    includedRecordIds: publicRecords.map((r) => r.id),
+    excludedPrivateCount: excludedPrivateRecords.length,
+    excludedInsightCount: excludedInsights.length,
+    generatedAt: new Date().toISOString(),
+    privacySnapshot: computePrivacySnapshot(records),
+  };
+}
